@@ -1,0 +1,150 @@
+version: '3.8'
+
+# ============================================================
+# Shared Airflow service definition (YAML anchor)
+# All Airflow services extend this to avoid repetition.
+# ============================================================
+x-airflow-common: &airflow-common
+  build:
+    context: ..                      # build context = etl_pipeline/ directory
+    dockerfile: docker/Dockerfile
+  env_file:
+    - ../credentials.env             # loads ALL env vars from credentials.env
+  environment:
+    PYTHONPATH: /opt/airflow         # makes `from tasks.extract import ...` work
+  volumes:
+    - ../dags:/opt/airflow/dags      # live-reload DAG changes without rebuild
+    - ../tasks:/opt/airflow/tasks
+    - ../utils:/opt/airflow/utils
+    - ../config:/opt/airflow/config
+    - ../sql:/opt/airflow/sql
+    - airflow-logs:/opt/airflow/logs
+    - airflow-plugins:/opt/airflow/plugins
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  networks:
+    - etl-network
+  restart: unless-stopped
+
+# ============================================================
+# Services
+# ============================================================
+services:
+
+  # ---- infrastructure ----------------------------------------
+
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER:     airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB:       airflow
+    volumes:
+      - postgres-db:/var/lib/postgresql/data
+    healthcheck:
+      test:         ["CMD", "pg_isready", "-U", "airflow"]
+      interval:     10s
+      timeout:      5s
+      retries:      5
+      start_period: 10s
+    networks:
+      - etl-network
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.2-alpine
+    healthcheck:
+      test:         ["CMD", "redis-cli", "ping"]
+      interval:     10s
+      timeout:      5s
+      retries:      5
+      start_period: 10s
+    networks:
+      - etl-network
+    restart: unless-stopped
+
+  # ---- one-shot init service (runs once, then exits) ---------
+
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db init
+        airflow users create \
+          --username airflow \
+          --password airflow \
+          --firstname Airflow \
+          --lastname Admin \
+          --role Admin \
+          --email admin@example.com && echo "Init complete"
+    restart: on-failure
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ---- Airflow services (wait for init to finish) -------------
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test:         ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval:     30s
+      timeout:      10s
+      retries:      5
+      start_period: 30s
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    healthcheck:
+      test:         ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname \"$${HOSTNAME}\""]
+      interval:     30s
+      timeout:      10s
+      retries:      5
+      start_period: 30s
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-worker:
+    <<: *airflow-common
+    command: celery worker
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "celery --app airflow.executors.celery_executor.app inspect ping -d \"celery@$${HOSTNAME}\""
+      interval:     30s
+      timeout:      10s
+      retries:      5
+      start_period: 30s
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+# ============================================================
+# Named volumes
+# ============================================================
+volumes:
+  postgres-db:
+  airflow-logs:
+  airflow-plugins:
+
+# ============================================================
+# Networks
+# ============================================================
+networks:
+  etl-network:
+    driver: bridge
